@@ -18,8 +18,11 @@ monotonic/
 │   │   ├── models.py            # RoomState & schedule constants
 │   │   └── rooms.py             # Room lifecycle, bar-boundary transitions, broadcasts
 │   ├── tests/
+│   │   ├── test_hotspot_launcher.py # Pytest suite for mocked nmcli hotspot launcher
 │   │   ├── test_mdns.py         # Pytest suite for mDNS config, port/IP detection & lifespan
 │   │   └── test_server.py       # Pytest suite (rooms, SNTP timestamps, bar-snap math)
+│   ├── hotspot_launcher.py      # Standalone Linux 5 GHz Wi-Fi hotspot CLI (`uv run host`)
+│   ├── README.md                # Backend setup, hotspot launcher & test guide
 │   ├── pyproject.toml
 │   ├── requirements.txt
 │   └── uv.lock
@@ -75,6 +78,20 @@ source .venv/bin/activate
 pip install -r requirements.txt
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
+
+### Dedicated 5 GHz Laptop Hotspot (Linux)
+
+On Linux with NetworkManager, a single command creates/reuses a persistent 5 GHz AP profile (`syncmetro-ap`), starts the sync server bound to the hotspot gateway IP with matching mDNS advertisement, displays a scannable Wi-Fi QR code, and restores your previous Wi-Fi connection on `Ctrl+C`:
+
+```bash
+# Prerequisite on Arch Linux (DHCP for NetworkManager shared mode)
+sudo pacman -S dnsmasq
+
+cd backend
+uv run host
+```
+
+Use `--band bg` for a 2.4 GHz fallback if your Wi-Fi driver disallows 5 GHz AP mode, or `--no-hotspot` to run Uvicorn without touching NetworkManager. See [backend/README.md](backend/README.md) for all flags and environment variables.
 
 ### Automatic LAN Discovery (mDNS)
 

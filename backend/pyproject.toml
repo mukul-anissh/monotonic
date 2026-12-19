@@ -20,6 +20,12 @@ dev = [
     "httpx>=0.27.0",
 ]
 
+[project.scripts]
+host = "hotspot_launcher:main"
+
+[tool.setuptools]
+py-modules = ["hotspot_launcher"]
+
 [tool.setuptools.packages.find]
 include = ["app*"]
 
