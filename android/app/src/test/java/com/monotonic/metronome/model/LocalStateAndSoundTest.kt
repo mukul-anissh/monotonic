@@ -52,4 +52,38 @@ class LocalStateAndSoundTest {
         assertEquals(expected, TimeSignaturePreset.PRESETS.map { it.label })
         assertEquals(listOf(4, 3, 6, 5, 7, 9, 12, 2), TimeSignaturePreset.PRESETS.map { it.beatsPerBar })
     }
+
+    @Test
+    fun testAudioDiagnosticsLabels() {
+        val exclusive = AudioDiagnostics(
+            hardwareLatencyMs = 12.5,
+            sampleRateHz = 48000,
+            isExclusiveMode = true,
+            audioApiName = "AAudio",
+            performanceModeName = "LowLatency",
+            usingHardwareTimestamp = true,
+            timestampJitterMs = 0.4,
+            xRunCount = 0,
+            bufferSizeInFrames = 384,
+            framesPerBurst = 192
+        )
+        assertEquals("LowLatency • Exclusive", exclusive.modeLabel)
+        assertEquals("Hardware Timestamp", exclusive.clockAnchorLabel)
+        assertEquals("384 frames (2x burst)", exclusive.bufferLabel)
+
+        val sharedFallback = AudioDiagnostics(
+            isExclusiveMode = false,
+            audioApiName = "OpenSL ES",
+            performanceModeName = "Normal",
+            usingHardwareTimestamp = false,
+            bufferSizeInFrames = 480,
+            framesPerBurst = 192
+        )
+        assertEquals("Normal • Shared", sharedFallback.modeLabel)
+        assertEquals("Monotonic Fallback", sharedFallback.clockAnchorLabel)
+        assertEquals("480 frames (2.5x burst)", sharedFallback.bufferLabel)
+
+        val uninitialized = AudioDiagnostics()
+        assertEquals("—", uninitialized.bufferLabel)
+    }
 }

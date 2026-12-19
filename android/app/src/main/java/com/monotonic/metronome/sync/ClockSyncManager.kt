@@ -37,7 +37,10 @@ class ClockSyncManager(
     private val initialBurstSize: Int = 20,
     private val driftBurstSize: Int = 8,
     private val burstGraceWaitMs: Long = 500L,
-    private val driftAlpha: Double = 0.25
+    private val driftAlpha: Double = 0.25,
+    private val minValidSamples: Int = 4,
+    private val maxRttSpikeFactor: Double = 3.0,
+    private val maxSingleDriftUpdateNs: Long = 5_000_000L
 ) {
     private class ActiveBurst(val id: Int) {
         val pendingSeqs = HashMap<Int, Long>()
@@ -54,6 +57,9 @@ class ClockSyncManager(
     private val burstLock = Any()
     private var activeBurst: ActiveBurst? = null
     private var sessionJob: Job? = null
+
+    @Volatile
+    private var baselineMinRttMs: Double? = null
 
     fun startSession(scope: CoroutineScope) {
         stop(resetOffset = true)
@@ -100,6 +106,7 @@ class ClockSyncManager(
             activeBurst = null
         }
         if (resetOffset) {
+            baselineMinRttMs = null
             _state.value = ClockSyncState()
         } else {
             _state.update { it.copy(isSyncing = false) }
@@ -180,31 +187,55 @@ class ClockSyncManager(
             }
 
             val analysis = ClockSyncMath.analyzeBurst(samplesSnapshot)
-            if (analysis != null) {
-                _state.update { prev ->
-                    val nextOffsetNs = if (useEma && prev.isSynced) {
-                        ClockSyncMath.applyDriftEma(
-                            currentOffsetNs = prev.offsetNs,
-                            measuredOffsetNs = analysis.meanOffsetNs,
-                            alpha = driftAlpha
-                        )
-                    } else {
-                        analysis.meanOffsetNs
+            val requiredValidSamples = minOf(minValidSamples, burstSize)
+            if (analysis == null || analysis.validSampleCount < requiredValidSamples) {
+                _state.update { it.copy(isSyncing = false) }
+                return
+            }
+
+            if (useEma && _state.value.isSynced) {
+                val baseline = baselineMinRttMs
+                if (baseline != null) {
+                    val thresholdMs = if (baseline > 0.0) baseline * maxRttSpikeFactor else 1.0
+                    if (analysis.minRttMs > thresholdMs) {
+                        // Reject congested multi-device Wi-Fi bursts instead of poisoning offset
+                        _state.update { it.copy(isSyncing = false) }
+                        return
                     }
-                    prev.copy(
-                        isSynced = true,
-                        isSyncing = false,
-                        offsetNs = nextOffsetNs,
-                        offsetMs = nextOffsetNs / 1_000_000.0,
-                        minRttMs = analysis.minRttMs,
-                        medianRttMs = analysis.medianRttMs,
-                        jitterMs = analysis.jitterMs,
-                        sampleCount = analysis.validSampleCount,
-                        lastSyncMonotonicNs = clock.nanoTime()
-                    )
+                }
+                baselineMinRttMs = if (baseline == null) {
+                    analysis.minRttMs
+                } else {
+                    minOf(baseline, analysis.minRttMs)
                 }
             } else {
-                _state.update { it.copy(isSyncing = false) }
+                baselineMinRttMs = analysis.minRttMs
+            }
+
+            _state.update { prev ->
+                val nextOffsetNs = if (useEma && prev.isSynced) {
+                    val rawEmaOffset = ClockSyncMath.applyDriftEma(
+                        currentOffsetNs = prev.offsetNs,
+                        measuredOffsetNs = analysis.meanOffsetNs,
+                        alpha = driftAlpha
+                    )
+                    val clampedDelta = (rawEmaOffset - prev.offsetNs)
+                        .coerceIn(-maxSingleDriftUpdateNs, maxSingleDriftUpdateNs)
+                    prev.offsetNs + clampedDelta
+                } else {
+                    analysis.meanOffsetNs
+                }
+                prev.copy(
+                    isSynced = true,
+                    isSyncing = false,
+                    offsetNs = nextOffsetNs,
+                    offsetMs = nextOffsetNs / 1_000_000.0,
+                    minRttMs = analysis.minRttMs,
+                    medianRttMs = analysis.medianRttMs,
+                    jitterMs = analysis.jitterMs,
+                    sampleCount = analysis.validSampleCount,
+                    lastSyncMonotonicNs = clock.nanoTime()
+                )
             }
         } finally {
             synchronized(burstLock) {

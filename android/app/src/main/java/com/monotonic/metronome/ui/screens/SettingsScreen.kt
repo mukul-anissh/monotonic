@@ -76,7 +76,6 @@ import com.monotonic.metronome.ui.theme.HairlineDivider
 import com.monotonic.metronome.ui.theme.ObsidianCanvas
 import com.monotonic.metronome.ui.theme.StatusAmber
 import com.monotonic.metronome.ui.theme.StatusCoral
-import com.monotonic.metronome.ui.theme.StatusEmerald
 import com.monotonic.metronome.ui.theme.StudioAmber
 import com.monotonic.metronome.ui.theme.SurfaceGrouped
 import com.monotonic.metronome.ui.theme.SurfaceTonal
@@ -416,45 +415,44 @@ fun SettingsScreen(
                         label = "Active Sample Rate",
                         value = "${uiState.audioDiagnostics.sampleRateHz} Hz"
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Oboe Sharing Mode",
-                            fontSize = 14.sp,
-                            color = TextSecondary
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (uiState.audioDiagnostics.isExclusiveMode) {
-                                            StatusEmerald
-                                        } else {
-                                            StatusAmber
-                                        }
-                                    )
-                            )
-                            Text(
-                                text = if (uiState.audioDiagnostics.isExclusiveMode) {
-                                    "Exclusive (${uiState.audioDiagnostics.audioApiName})"
-                                } else {
-                                    "Shared (${uiState.audioDiagnostics.audioApiName})"
-                                },
-                                fontSize = 13.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Medium,
-                                color = TextPrimary
-                            )
+                    DiagnosticRow(
+                        label = "Audio Backend",
+                        value = uiState.audioDiagnostics.audioApiName
+                    )
+                    DiagnosticRow(
+                        label = "Mode",
+                        value = uiState.audioDiagnostics.modeLabel
+                    )
+                    DiagnosticRow(
+                        label = "Clock Anchor",
+                        value = uiState.audioDiagnostics.clockAnchorLabel
+                    )
+                    DiagnosticRow(
+                        label = "Timestamp Jitter",
+                        value = String.format(
+                            Locale.US,
+                            "%.2f ms",
+                            uiState.audioDiagnostics.timestampJitterMs
+                        ),
+                        valueColor = if (uiState.audioDiagnostics.timestampJitterMs > 5.0) {
+                            StatusAmber
+                        } else {
+                            TextPrimary
                         }
-                    }
+                    )
+                    DiagnosticRow(
+                        label = "Audio Dropouts (XRuns)",
+                        value = "${uiState.audioDiagnostics.xRunCount}",
+                        valueColor = if (uiState.audioDiagnostics.xRunCount > 0) {
+                            StatusAmber
+                        } else {
+                            TextPrimary
+                        }
+                    )
+                    DiagnosticRow(
+                        label = "Buffer",
+                        value = uiState.audioDiagnostics.bufferLabel
+                    )
 
                     if (uiState.isInRoom) {
                         Spacer(modifier = Modifier.height(2.dp))

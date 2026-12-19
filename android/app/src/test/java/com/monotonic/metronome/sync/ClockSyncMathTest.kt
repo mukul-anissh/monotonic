@@ -185,4 +185,164 @@ class ClockSyncMathTest {
 
         manager.stop()
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testCongestedWifiDriftBurst5xRttIgnored() = runTest {
+        var simulatedLocalNs = 10_000_000_000L
+        var simulatedServerOffsetNs = 500_000_000_000L
+        var uplinkNs = 1_000_000L
+        var downlinkNs = 1_000_000L
+        val clock = MonotonicClock { simulatedLocalNs + testScheduler.currentTime * 1_000_000L }
+
+        lateinit var manager: ClockSyncManager
+        manager = ClockSyncManager(
+            clock = clock,
+            sendPing = { seq, t1 ->
+                val t2 = t1 + simulatedServerOffsetNs + uplinkNs
+                val t3 = t2 + 50_000L
+                val t4 = (t3 - simulatedServerOffsetNs) + downlinkNs
+                manager.onSyncPong(seq, t1, t2, t3, t4)
+                true
+            },
+            pingIntervalMs = 75L,
+            driftIntervalMs = 20_000L,
+            initialBurstSize = 20,
+            driftBurstSize = 8,
+            burstGraceWaitMs = 200L,
+            driftAlpha = 0.25
+        )
+
+        manager.startSession(this)
+        runCurrent()
+        advanceTimeBy(1_600L)
+        runCurrent()
+
+        val baselineState = manager.state.value
+        assertTrue(baselineState.isSynced)
+        assertEquals(2.0, baselineState.minRttMs, 0.01)
+        assertEquals(simulatedServerOffsetNs, baselineState.offsetNs)
+
+        // Simulate congested Wi-Fi burst: min RTT spikes 5x (10 ms) with asymmetric +8 ms uplink
+        uplinkNs = 9_000_000L
+        downlinkNs = 1_000_000L
+        advanceTimeBy(20_600L)
+        runCurrent()
+
+        val afterCongestedBurst = manager.state.value
+        assertEquals(baselineState.offsetNs, afterCongestedBurst.offsetNs)
+        assertEquals(baselineState.minRttMs, afterCongestedBurst.minRttMs, 0.001)
+        assertEquals(baselineState.sampleCount, afterCongestedBurst.sampleCount)
+
+        // Next drift burst is clean again with +4 ms true clock drift -> accepted (+1 ms EMA step)
+        uplinkNs = 1_000_000L
+        downlinkNs = 1_000_000L
+        simulatedServerOffsetNs += 4_000_000L
+        advanceTimeBy(20_600L)
+        runCurrent()
+
+        val afterCleanBurst = manager.state.value
+        assertEquals(500_001_000_000L, afterCleanBurst.offsetNs)
+        assertEquals(2.0, afterCleanBurst.minRttMs, 0.01)
+
+        manager.stop()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testDriftBurstWithFewerThan4ValidPingsIgnored() = runTest {
+        var simulatedLocalNs = 10_000_000_000L
+        var simulatedServerOffsetNs = 300_000_000_000L
+        var dropAfterCount = Int.MAX_VALUE
+        var driftPingCount = 0
+        val clock = MonotonicClock { simulatedLocalNs + testScheduler.currentTime * 1_000_000L }
+
+        lateinit var manager: ClockSyncManager
+        manager = ClockSyncManager(
+            clock = clock,
+            sendPing = { seq, t1 ->
+                val allow = if (dropAfterCount < Int.MAX_VALUE) {
+                    driftPingCount++ < dropAfterCount
+                } else {
+                    true
+                }
+                if (allow) {
+                    val t2 = t1 + simulatedServerOffsetNs + 1_000_000L
+                    val t3 = t2 + 50_000L
+                    val t4 = (t3 - simulatedServerOffsetNs) + 1_000_000L
+                    manager.onSyncPong(seq, t1, t2, t3, t4)
+                }
+                true
+            },
+            pingIntervalMs = 75L,
+            driftIntervalMs = 20_000L,
+            initialBurstSize = 20,
+            driftBurstSize = 8,
+            burstGraceWaitMs = 200L,
+            driftAlpha = 0.25
+        )
+
+        manager.startSession(this)
+        runCurrent()
+        advanceTimeBy(1_600L)
+        runCurrent()
+
+        val baselineState = manager.state.value
+        assertTrue(baselineState.isSynced)
+        assertEquals(simulatedServerOffsetNs, baselineState.offsetNs)
+
+        // Only 3 valid pongs arrive on the drift burst with a +10 ms shift -> must be ignored
+        simulatedServerOffsetNs += 10_000_000L
+        dropAfterCount = 3
+        advanceTimeBy(21_000L)
+        runCurrent()
+
+        val afterSparseBurst = manager.state.value
+        assertEquals(baselineState.offsetNs, afterSparseBurst.offsetNs)
+        assertEquals(baselineState.sampleCount, afterSparseBurst.sampleCount)
+
+        manager.stop()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun testSingleDriftBurstUpdateClampedTo5ms() = runTest {
+        var simulatedLocalNs = 10_000_000_000L
+        var simulatedServerOffsetNs = 100_000_000_000L
+        val clock = MonotonicClock { simulatedLocalNs + testScheduler.currentTime * 1_000_000L }
+
+        lateinit var manager: ClockSyncManager
+        manager = ClockSyncManager(
+            clock = clock,
+            sendPing = { seq, t1 ->
+                val t2 = t1 + simulatedServerOffsetNs + 1_000_000L
+                val t3 = t2 + 50_000L
+                val t4 = (t3 - simulatedServerOffsetNs) + 1_000_000L
+                manager.onSyncPong(seq, t1, t2, t3, t4)
+                true
+            },
+            pingIntervalMs = 75L,
+            driftIntervalMs = 20_000L,
+            initialBurstSize = 20,
+            driftBurstSize = 8,
+            burstGraceWaitMs = 200L,
+            driftAlpha = 0.25
+        )
+
+        manager.startSession(this)
+        runCurrent()
+        advanceTimeBy(1_600L)
+        runCurrent()
+
+        assertEquals(100_000_000_000L, manager.state.value.offsetNs)
+
+        // +40 ms jump -> raw EMA (0.25) would be +10 ms, clamped to +5 ms
+        simulatedServerOffsetNs += 40_000_000L
+        advanceTimeBy(20_600L)
+        runCurrent()
+
+        assertEquals(100_005_000_000L, manager.state.value.offsetNs)
+
+        manager.stop()
+    }
 }

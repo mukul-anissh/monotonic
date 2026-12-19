@@ -3,65 +3,19 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 
 #include <oboe/Oboe.h>
 
 #include "ClickSynth.h"
+#include "MetronomeTimingCore.h"
 
 namespace monotonic {
 
-struct TransportParams {
-    bool isPlaying{false};
-    int64_t localStartTimeNs{0};
-    double bpm{120.0};
-    int32_t beatsPerBar{4};
-    int32_t subdivision{1};
-    int64_t manualOffsetNs{0};
-    float volume{0.85f};
-    int64_t stateVersion{0};
-};
-
 /**
- * Single-producer, single-consumer wait-free triple buffer for passing transport
- * snapshots from JNI control calls to the real-time audio callback without locks.
- */
-template <typename T>
-class TripleBuffer {
-public:
-    TripleBuffer() {
-        mMiddle.store(static_cast<uint8_t>(2u << 1u), std::memory_order_relaxed);
-    }
-
-    void publish(const T& value) noexcept {
-        mSlots[mWriterIdx] = value;
-        const uint8_t nextMiddle = static_cast<uint8_t>((mWriterIdx << 1u) | 1u);
-        const uint8_t prev = mMiddle.exchange(nextMiddle, std::memory_order_acq_rel);
-        mWriterIdx = static_cast<uint8_t>(prev >> 1u);
-    }
-
-    bool consume(T& out) noexcept {
-        const uint8_t curr = mMiddle.load(std::memory_order_acquire);
-        if ((curr & 1u) == 0u) {
-            return false;
-        }
-        const uint8_t nextMiddle = static_cast<uint8_t>(mReaderIdx << 1u);
-        const uint8_t prev = mMiddle.exchange(nextMiddle, std::memory_order_acq_rel);
-        mReaderIdx = static_cast<uint8_t>(prev >> 1u);
-        out = mSlots[mReaderIdx];
-        return true;
-    }
-
-private:
-    std::array<T, 3> mSlots{};
-    uint8_t mWriterIdx{0};
-    uint8_t mReaderIdx{1};
-    std::atomic<uint8_t> mMiddle{0};
-};
-
-/**
- * Low-latency Oboe output engine that schedules precomputed click bursts against
- * hardware output presentation timestamps on CLOCK_MONOTONIC.
+ * Low-latency Oboe output engine that schedules precomputed click bursts using a
+ * sample-locked, jitter-proof clock filter anchored to CLOCK_MONOTONIC.
  */
 class MetronomeEngine final : public oboe::AudioStreamDataCallback,
                               public oboe::AudioStreamErrorCallback {
@@ -75,6 +29,7 @@ public:
     bool startStream();
     void stopStream();
     bool restartStream();
+    void pollStreamHealth();
 
     void updateTransport(const TransportParams& params);
 
@@ -89,15 +44,15 @@ public:
     }
 
     int32_t getCurrentBeatIndex() const noexcept {
-        return mCurrentBeatIndex.load(std::memory_order_relaxed);
+        return mTimingCore.getCurrentBeatIndex();
     }
 
     int64_t getBeatSequence() const noexcept {
-        return mBeatSequence.load(std::memory_order_relaxed);
+        return mTimingCore.getBeatSequence();
     }
 
     double getMeasuredHardwareLatencyMs() const noexcept {
-        return mMeasuredHardwareLatencyMs.load(std::memory_order_relaxed);
+        return mTimingCore.getMeasuredHardwareLatencyMs();
     }
 
     int32_t getSampleRate() const noexcept {
@@ -110,6 +65,30 @@ public:
 
     int32_t getAudioApi() const noexcept {
         return mAudioApiAtomic.load(std::memory_order_relaxed);
+    }
+
+    int32_t getPerformanceMode() const noexcept {
+        return mPerformanceModeAtomic.load(std::memory_order_relaxed);
+    }
+
+    bool isUsingHardwareTimestamp() const noexcept {
+        return mTimingCore.isUsingHardwareTimestamp();
+    }
+
+    double getTimestampJitterMs() const noexcept {
+        return mTimingCore.getTimestampJitterMs();
+    }
+
+    int32_t getXRunCount() const noexcept {
+        return mXRunCountAtomic.load(std::memory_order_relaxed);
+    }
+
+    int32_t getBufferSizeInFrames() const noexcept {
+        return mBufferSizeInFramesAtomic.load(std::memory_order_relaxed);
+    }
+
+    int32_t getFramesPerBurst() const noexcept {
+        return mFramesPerBurstAtomic.load(std::memory_order_relaxed);
     }
 
     oboe::DataCallbackResult onAudioReady(
@@ -135,21 +114,16 @@ private:
     std::mutex mStreamMutex;
     std::mutex mControlMutex;
     std::shared_ptr<oboe::AudioStream> mStream;
+    int32_t mLastXRunCountDuringPlayback{0};
 
     std::atomic<bool> mShouldBeRunning{false};
     std::atomic<bool> mIsDestroying{false};
 
     ClickSynth mClickSynth;
-    TripleBuffer<TransportParams> mTransportBuffer;
+    MetronomeTimingCore mTimingCore;
     TransportParams mLastPublishedParams{};
 
-    // Audio-thread-only playback state (reset while stream is stopped)
-    TransportParams mActiveSchedule{};
-    TransportParams mPendingSchedule{};
-    bool mHasPending{false};
-    int64_t mLastAppliedStateVersion{-1};
-    int64_t mLastTriggeredStep{-1};
-    bool mSawPreStart{false};
+    // Audio-thread-only active synthesis voices (reset while stream is stopped)
     static constexpr size_t kMaxVoices = 4;
     std::array<ActiveVoice, kMaxVoices> mVoices{};
 
@@ -157,13 +131,15 @@ private:
     std::atomic<uint32_t> mAccentBitmask{0x55555556u};
     std::atomic<int32_t> mSoundProfile{0};
 
-    // Lock-free diagnostics exposed to Kotlin UI
-    std::atomic<int32_t> mCurrentBeatIndex{-1};
-    std::atomic<int64_t> mBeatSequence{0};
-    std::atomic<double> mMeasuredHardwareLatencyMs{0.0};
+    // Lock-free diagnostics and fallback latency configuration
     std::atomic<int32_t> mSampleRateAtomic{48000};
     std::atomic<bool> mIsExclusiveAtomic{false};
     std::atomic<int32_t> mAudioApiAtomic{0};
+    std::atomic<int32_t> mPerformanceModeAtomic{static_cast<int32_t>(oboe::PerformanceMode::None)};
+    std::atomic<int32_t> mXRunCountAtomic{0};
+    std::atomic<int32_t> mBufferSizeInFramesAtomic{0};
+    std::atomic<int32_t> mFramesPerBurstAtomic{0};
+    std::atomic<int64_t> mFallbackLatencyNsAtomic{25000000LL};
 };
 
 }  // namespace monotonic

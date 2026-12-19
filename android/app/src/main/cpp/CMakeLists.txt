@@ -12,6 +12,7 @@ add_library(
     monotonic_audio
     SHARED
     ClickSynth.cpp
+    MetronomeTimingCore.cpp
     MetronomeEngine.cpp
     jni_bridge.cpp
 )

@@ -181,4 +181,77 @@ Java_com_monotonic_metronome_audio_NativeMetronomeEngine_nativeGetAudioApi(
     return engine ? static_cast<jint>(engine->getAudioApi()) : 0;
 }
 
+JNIEXPORT jint JNICALL
+Java_com_monotonic_metronome_audio_NativeMetronomeEngine_nativeGetPerformanceMode(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle
+) {
+    auto* engine = fromHandle(handle);
+    return engine ? static_cast<jint>(engine->getPerformanceMode()) : 10;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_monotonic_metronome_audio_NativeMetronomeEngine_nativeIsUsingHardwareTimestamp(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle
+) {
+    auto* engine = fromHandle(handle);
+    if (!engine) return JNI_FALSE;
+    return engine->isUsingHardwareTimestamp() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_monotonic_metronome_audio_NativeMetronomeEngine_nativeGetTimestampJitterMs(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle
+) {
+    auto* engine = fromHandle(handle);
+    return engine ? static_cast<jdouble>(engine->getTimestampJitterMs()) : 0.0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_monotonic_metronome_audio_NativeMetronomeEngine_nativeGetXRunCount(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle
+) {
+    auto* engine = fromHandle(handle);
+    return engine ? static_cast<jint>(engine->getXRunCount()) : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_monotonic_metronome_audio_NativeMetronomeEngine_nativeGetBufferSizeInFrames(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle
+) {
+    auto* engine = fromHandle(handle);
+    return engine ? static_cast<jint>(engine->getBufferSizeInFrames()) : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_monotonic_metronome_audio_NativeMetronomeEngine_nativeGetFramesPerBurst(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle
+) {
+    auto* engine = fromHandle(handle);
+    return engine ? static_cast<jint>(engine->getFramesPerBurst()) : 0;
+}
+
+JNIEXPORT void JNICALL
+Java_com_monotonic_metronome_audio_NativeMetronomeEngine_nativePollStreamHealth(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle
+) {
+    auto* engine = fromHandle(handle);
+    if (engine) {
+        engine->pollStreamHealth();
+    }
+}
+
 }  // extern "C"

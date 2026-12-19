@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
@@ -89,6 +90,9 @@ class MetronomeSessionController(application: Application) {
     private val tapTimestampsNs = ArrayDeque<Long>()
     private var lastRoomNudgeNs: Long = 0L
     private var lastRoomNudgeBpm: Double = 120.0
+    private val diagnosticsLock = Any()
+    @Volatile
+    private var isUiForeground: Boolean = false
     private var diagnosticsJob: Job? = null
 
     private lateinit var webSocketClient: RoomWebSocketClient
@@ -230,16 +234,15 @@ class MetronomeSessionController(application: Application) {
     }
 
     fun onUiForegroundChanged(isForeground: Boolean) {
+        isUiForeground = isForeground
         if (isForeground) {
             sessionScope.launch(Dispatchers.IO) {
                 nativeEngine.startStream()
+                nativeEngine.pollStreamHealth()
                 refreshAudioDiagnostics()
             }
-            startDiagnosticsPolling()
-        } else {
-            diagnosticsJob?.cancel()
-            diagnosticsJob = null
         }
+        syncDiagnosticsPolling(isPlaying = _uiState.value.isPlaying)
     }
 
     fun consumeShouldRequestNotificationPermission(): Boolean {
@@ -946,12 +949,26 @@ class MetronomeSessionController(application: Application) {
         }
     }
 
-    private fun startDiagnosticsPolling() {
-        diagnosticsJob?.cancel()
-        diagnosticsJob = sessionScope.launch {
-            while (isActive) {
-                refreshAudioDiagnostics()
-                delay(500L)
+    private fun syncDiagnosticsPolling(isPlaying: Boolean) {
+        synchronized(diagnosticsLock) {
+            if (isUiForeground || isPlaying) {
+                if (diagnosticsJob?.isActive == true) return
+                diagnosticsJob = sessionScope.launch {
+                    while (isActive) {
+                        withContext(Dispatchers.IO) {
+                            nativeEngine.pollStreamHealth()
+                        }
+                        if (isUiForeground) {
+                            refreshAudioDiagnostics()
+                            delay(500L)
+                        } else {
+                            delay(1_000L)
+                        }
+                    }
+                }
+            } else {
+                diagnosticsJob?.cancel()
+                diagnosticsJob = null
             }
         }
     }
@@ -961,7 +978,13 @@ class MetronomeSessionController(application: Application) {
             hardwareLatencyMs = nativeEngine.getMeasuredHardwareLatencyMs(),
             sampleRateHz = nativeEngine.getSampleRate(),
             isExclusiveMode = nativeEngine.isExclusiveSharingMode(),
-            audioApiName = nativeEngine.getAudioApiName()
+            audioApiName = nativeEngine.getAudioApiName(),
+            performanceModeName = nativeEngine.getPerformanceModeName(),
+            usingHardwareTimestamp = nativeEngine.isUsingHardwareTimestamp(),
+            timestampJitterMs = nativeEngine.getTimestampJitterMs(),
+            xRunCount = nativeEngine.getXRunCount(),
+            bufferSizeInFrames = nativeEngine.getBufferSizeInFrames(),
+            framesPerBurst = nativeEngine.getFramesPerBurst()
         )
         _uiState.update { it.copy(audioDiagnostics = diag) }
     }
@@ -978,6 +1001,7 @@ class MetronomeSessionController(application: Application) {
             pushSnapshotToNativeLocked(updated)
         }
         syncForegroundService(updated)
+        syncDiagnosticsPolling(isPlaying = updated.isPlaying)
     }
 
     private fun syncForegroundService(state: AppUiState) {

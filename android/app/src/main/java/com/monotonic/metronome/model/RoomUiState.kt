@@ -74,8 +74,36 @@ data class AudioDiagnostics(
     val hardwareLatencyMs: Double = 0.0,
     val sampleRateHz: Int = 48000,
     val isExclusiveMode: Boolean = false,
-    val audioApiName: String = "Auto"
-)
+    val audioApiName: String = "Auto",
+    val performanceModeName: String = "Normal",
+    val usingHardwareTimestamp: Boolean = false,
+    val timestampJitterMs: Double = 0.0,
+    val xRunCount: Int = 0,
+    val bufferSizeInFrames: Int = 0,
+    val framesPerBurst: Int = 0
+) {
+    val modeLabel: String
+        get() = "$performanceModeName • ${if (isExclusiveMode) "Exclusive" else "Shared"}"
+
+    val clockAnchorLabel: String
+        get() = if (usingHardwareTimestamp) "Hardware Timestamp" else "Monotonic Fallback"
+
+    val bufferLabel: String
+        get() {
+            if (bufferSizeInFrames <= 0) return "—"
+            if (framesPerBurst <= 0) return "$bufferSizeInFrames frames"
+            val burstText = if (bufferSizeInFrames % framesPerBurst == 0) {
+                "${bufferSizeInFrames / framesPerBurst}x"
+            } else {
+                String.format(
+                    java.util.Locale.US,
+                    "%.1fx",
+                    bufferSizeInFrames.toDouble() / framesPerBurst.toDouble()
+                )
+            }
+            return "$bufferSizeInFrames frames ($burstText burst)"
+        }
+}
 
 data class DiscoveredServer(
     val name: String,

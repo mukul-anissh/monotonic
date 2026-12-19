@@ -1,6 +1,7 @@
 #include "MetronomeEngine.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <ctime>
 
@@ -11,13 +12,23 @@ namespace monotonic {
 namespace {
 constexpr const char* kLogTag = "MonotonicEngine";
 constexpr int64_t kNsPerSec = 1000000000LL;
-constexpr double kNsPerMinute = 60000000000.0;
 constexpr double kDefaultFallbackLatencyMs = 25.0;
 
 inline int64_t readClockMonotonicNs() noexcept {
     struct timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<int64_t>(ts.tv_sec) * kNsPerSec + static_cast<int64_t>(ts.tv_nsec);
+}
+
+inline int64_t computeFallbackLatencyNs(int32_t bufferSizeInFrames, int32_t sampleRate) noexcept {
+    const double latencyMs = bufferSizeInFrames > 0
+        ? std::clamp(
+              static_cast<double>(bufferSizeInFrames) * 1000.0 / static_cast<double>(sampleRate),
+              10.0,
+              200.0
+          )
+        : kDefaultFallbackLatencyMs;
+    return static_cast<int64_t>(std::llround(latencyMs * 1000000.0));
 }
 }  // namespace
 
@@ -44,7 +55,6 @@ void MetronomeEngine::stopStream() {
     mShouldBeRunning.store(false, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mStreamMutex);
     closeStreamLocked();
-    mCurrentBeatIndex.store(-1, std::memory_order_relaxed);
 }
 
 bool MetronomeEngine::restartStream() {
@@ -57,10 +67,71 @@ bool MetronomeEngine::restartStream() {
     return openAndStartLocked();
 }
 
+void MetronomeEngine::pollStreamHealth() {
+    std::lock_guard<std::mutex> lock(mStreamMutex);
+    if (!mStream || mStream->getState() != oboe::StreamState::Started) {
+        return;
+    }
+
+    const int32_t sampleRate = std::max(mStream->getSampleRate(), 8000);
+    const int32_t framesPerBurst = std::max(mStream->getFramesPerBurst(), 0);
+    const int32_t capacityInFrames = mStream->getBufferCapacityInFrames();
+    int32_t currentBufferSize = mStream->getBufferSizeInFrames();
+    if (currentBufferSize > 0) {
+        mBufferSizeInFramesAtomic.store(currentBufferSize, std::memory_order_relaxed);
+    }
+
+    if (!mStream->isXRunCountSupported()) {
+        return;
+    }
+
+    const auto xRunResult = mStream->getXRunCount();
+    if (xRunResult != oboe::Result::OK) {
+        return;
+    }
+
+    const int32_t xRuns = std::max(0, xRunResult.value());
+    mXRunCountAtomic.store(xRuns, std::memory_order_relaxed);
+
+    if (mTimingCore.isActivelyPlaying()) {
+        if (xRuns > mLastXRunCountDuringPlayback) {
+            mLastXRunCountDuringPlayback = xRuns;
+            if (framesPerBurst > 0 && capacityInFrames > 0) {
+                const int32_t targetBuffer = std::min(capacityInFrames, framesPerBurst * 3);
+                if (targetBuffer > currentBufferSize) {
+                    const auto setRes = mStream->setBufferSizeInFrames(targetBuffer);
+                    const int32_t updatedBuffer = (setRes == oboe::Result::OK && setRes.value() > 0)
+                        ? setRes.value()
+                        : mStream->getBufferSizeInFrames();
+                    if (updatedBuffer > 0) {
+                        currentBufferSize = updatedBuffer;
+                        mBufferSizeInFramesAtomic.store(updatedBuffer, std::memory_order_relaxed);
+                        mFallbackLatencyNsAtomic.store(
+                            computeFallbackLatencyNs(updatedBuffer, sampleRate),
+                            std::memory_order_relaxed
+                        );
+                    }
+                    __android_log_print(
+                        ANDROID_LOG_WARN,
+                        kLogTag,
+                        "XRun detected (total=%d); increased buffer size to %d frames (burst=%d, cap=%d)",
+                        xRuns,
+                        currentBufferSize,
+                        framesPerBurst,
+                        capacityInFrames
+                    );
+                }
+            }
+        }
+    } else {
+        mLastXRunCountDuringPlayback = xRuns;
+    }
+}
+
 void MetronomeEngine::updateTransport(const TransportParams& params) {
     std::lock_guard<std::mutex> lock(mControlMutex);
     mLastPublishedParams = params;
-    mTransportBuffer.publish(params);
+    mTimingCore.publishTransport(params);
 }
 
 bool MetronomeEngine::openAndStartLocked() {
@@ -88,33 +159,50 @@ bool MetronomeEngine::openAndStartLocked() {
     }
 
     const int32_t sampleRate = std::max(mStream->getSampleRate(), 8000);
-    const int32_t framesPerBurst = mStream->getFramesPerBurst();
+    const int32_t framesPerBurst = std::max(mStream->getFramesPerBurst(), 0);
+    const int32_t capacityInFrames = mStream->getBufferCapacityInFrames();
+    int32_t actualBufferSize = mStream->getBufferSizeInFrames();
     if (framesPerBurst > 0) {
-        mStream->setBufferSizeInFrames(framesPerBurst * 2);
+        int32_t targetBuffer = framesPerBurst * 2;
+        if (capacityInFrames > 0) {
+            targetBuffer = std::min(capacityInFrames, targetBuffer);
+        }
+        const auto setRes = mStream->setBufferSizeInFrames(targetBuffer);
+        if (setRes == oboe::Result::OK && setRes.value() > 0) {
+            actualBufferSize = setRes.value();
+        } else {
+            actualBufferSize = mStream->getBufferSizeInFrames();
+        }
     }
 
     mClickSynth.generate(sampleRate);
 
-    // Reset audio-thread state while stream is stopped and re-publish latest transport
-    mActiveSchedule = TransportParams{};
-    mPendingSchedule = TransportParams{};
-    mHasPending = false;
-    mLastAppliedStateVersion = -1;
-    mLastTriggeredStep = -1;
-    mSawPreStart = false;
+    // Reset audio-thread timing & voice state while stream is stopped and re-publish transport
+    mTimingCore.resetStream();
     mVoices.fill(ActiveVoice{});
-    mCurrentBeatIndex.store(-1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> controlLock(mControlMutex);
-        mTransportBuffer.publish(mLastPublishedParams);
+        mTimingCore.publishTransport(mLastPublishedParams);
     }
 
     mSampleRateAtomic.store(sampleRate, std::memory_order_relaxed);
+    mFramesPerBurstAtomic.store(framesPerBurst, std::memory_order_relaxed);
+    mBufferSizeInFramesAtomic.store(std::max(0, actualBufferSize), std::memory_order_relaxed);
+    mPerformanceModeAtomic.store(
+        static_cast<int32_t>(mStream->getPerformanceMode()),
+        std::memory_order_relaxed
+    );
     mIsExclusiveAtomic.store(
         mStream->getSharingMode() == oboe::SharingMode::Exclusive,
         std::memory_order_relaxed
     );
     mAudioApiAtomic.store(static_cast<int32_t>(mStream->getAudioApi()), std::memory_order_relaxed);
+    mXRunCountAtomic.store(0, std::memory_order_relaxed);
+    mLastXRunCountDuringPlayback = 0;
+    mFallbackLatencyNsAtomic.store(
+        computeFallbackLatencyNs(actualBufferSize, sampleRate),
+        std::memory_order_relaxed
+    );
 
     result = mStream->requestStart();
     if (result != oboe::Result::OK) {
@@ -131,9 +219,12 @@ bool MetronomeEngine::openAndStartLocked() {
     __android_log_print(
         ANDROID_LOG_INFO,
         kLogTag,
-        "Oboe stream started: rate=%d Hz, burst=%d, sharing=%s, api=%s",
+        "Oboe stream started: rate=%d Hz, burst=%d, buf=%d/%d, perf=%s, sharing=%s, api=%s",
         sampleRate,
         framesPerBurst,
+        actualBufferSize,
+        capacityInFrames,
+        oboe::convertToText(mStream->getPerformanceMode()),
         oboe::convertToText(mStream->getSharingMode()),
         oboe::convertToText(mStream->getAudioApi())
     );
@@ -146,6 +237,7 @@ void MetronomeEngine::closeStreamLocked() {
         mStream->close();
         mStream.reset();
     }
+    mTimingCore.resetStream();
 }
 
 void MetronomeEngine::onErrorAfterClose(oboe::AudioStream* /*audioStream*/, oboe::Result error) {
@@ -188,7 +280,7 @@ oboe::DataCallbackResult MetronomeEngine::onAudioReady(
     int32_t numFrames
 ) {
     // STRICT REAL-TIME CALLBACK:
-    // No heap allocations, no mutex locks, no JNI, and no logging.
+    // No heap allocations, no mutex locks, no JNI, no logging, and no calculateLatencyMillis().
     auto* out = static_cast<float*>(audioData);
     if (!out || numFrames <= 0) {
         return oboe::DataCallbackResult::Continue;
@@ -196,54 +288,8 @@ oboe::DataCallbackResult MetronomeEngine::onAudioReady(
     std::fill(out, out + numFrames, 0.0f);
 
     const int64_t nowNs = readClockMonotonicNs();
-
-    TransportParams incoming{};
-    if (mTransportBuffer.consume(incoming)) {
-        if (incoming.stateVersion != mLastAppliedStateVersion) {
-            if (!incoming.isPlaying) {
-                mActiveSchedule.isPlaying = false;
-                mHasPending = false;
-                mLastTriggeredStep = -1;
-                mSawPreStart = false;
-                mCurrentBeatIndex.store(-1, std::memory_order_relaxed);
-            } else {
-                const int64_t incomingEffective =
-                    incoming.localStartTimeNs + incoming.manualOffsetNs;
-                const int64_t activeEffective =
-                    mActiveSchedule.localStartTimeNs + mActiveSchedule.manualOffsetNs;
-
-                if (mActiveSchedule.isPlaying &&
-                    incomingEffective > nowNs &&
-                    incomingEffective > activeEffective) {
-                    mPendingSchedule = incoming;
-                    mHasPending = true;
-                } else {
-                    mActiveSchedule = incoming;
-                    mHasPending = false;
-                    mLastTriggeredStep = -1;
-                    mSawPreStart = false;
-                }
-            }
-            mLastAppliedStateVersion = incoming.stateVersion;
-        } else {
-            // Same stateVersion: drift smoothing, manual calibration, or focus ducking
-            if (mHasPending) {
-                const int64_t delta =
-                    incoming.localStartTimeNs - mPendingSchedule.localStartTimeNs;
-                mActiveSchedule.localStartTimeNs += delta;
-                mPendingSchedule.localStartTimeNs = incoming.localStartTimeNs;
-                mPendingSchedule.manualOffsetNs = incoming.manualOffsetNs;
-                mPendingSchedule.volume = incoming.volume;
-            } else {
-                mActiveSchedule.localStartTimeNs = incoming.localStartTimeNs;
-            }
-            mActiveSchedule.manualOffsetNs = incoming.manualOffsetNs;
-            mActiveSchedule.volume = incoming.volume;
-        }
-    }
-
     const int32_t sampleRate = std::max(audioStream->getSampleRate(), 8000);
-    const int64_t bufferStartFrame = audioStream->getFramesWritten();
+    const int64_t streamFramesWritten = audioStream->getFramesWritten();
 
     int64_t timestampFramePosition = 0;
     int64_t timestampTimeNs = 0;
@@ -253,120 +299,35 @@ oboe::DataCallbackResult MetronomeEngine::onAudioReady(
         &timestampTimeNs
     );
 
-    bool useHardwareTimestamp = false;
-    if (tsResult == oboe::Result::OK && timestampTimeNs > 0) {
-        const int64_t bufferStartPlayTimeNs =
-            timestampTimeNs + ((bufferStartFrame - timestampFramePosition) * kNsPerSec) / sampleRate;
-        const int64_t estimatedLatencyNs = bufferStartPlayTimeNs - nowNs;
-        if (estimatedLatencyNs >= -5000000LL && estimatedLatencyNs <= 500000000LL) {
-            useHardwareTimestamp = true;
-            mMeasuredHardwareLatencyMs.store(
-                static_cast<double>(estimatedLatencyNs) / 1000000.0,
-                std::memory_order_relaxed
-            );
-        }
-    }
-
-    int64_t fallbackBufferStartPlayNs = 0;
-    if (!useHardwareTimestamp) {
-        const auto latencyResult = audioStream->calculateLatencyMillis();
-        double latencyMs = kDefaultFallbackLatencyMs;
-        if (latencyResult == oboe::Result::OK &&
-            latencyResult.value() > 0.0 &&
-            latencyResult.value() < 500.0) {
-            latencyMs = latencyResult.value();
-        }
-        mMeasuredHardwareLatencyMs.store(latencyMs, std::memory_order_relaxed);
-        fallbackBufferStartPlayNs =
-            nowNs + static_cast<int64_t>(std::llround(latencyMs * 1000000.0));
-    }
+    ClockObservation obs;
+    obs.nowNs = nowNs;
+    obs.sampleRate = sampleRate;
+    obs.numFrames = numFrames;
+    obs.streamFramesWritten = streamFramesWritten;
+    obs.hasHardwareTimestamp =
+        (tsResult == oboe::Result::OK && timestampFramePosition > 0 && timestampTimeNs > 0);
+    obs.tsFramePosition = timestampFramePosition;
+    obs.tsTimeNs = timestampTimeNs;
+    obs.fallbackLatencyNs = mFallbackLatencyNsAtomic.load(std::memory_order_relaxed);
 
     const uint32_t accentBitmask = mAccentBitmask.load(std::memory_order_relaxed);
+    std::array<TriggerEvent, MetronomeTimingCore::kMaxTriggersPerCallback> triggers{};
+    size_t triggerCount = 0;
+    float activeVolume = 0.0f;
+
+    mTimingCore.processCallback(obs, accentBitmask, triggers, triggerCount, activeVolume);
+
     const int32_t rawProfile = mSoundProfile.load(std::memory_order_relaxed);
     constexpr int32_t kMaxProfile = static_cast<int32_t>(ClickSynth::kNumSoundProfiles) - 1;
     const SoundProfile activeProfile = static_cast<SoundProfile>(
         rawProfile < 0 ? 0 : (rawProfile > kMaxProfile ? kMaxProfile : rawProfile)
     );
 
+    size_t nextTriggerIdx = 0;
     for (int32_t i = 0; i < numFrames; ++i) {
-        const int64_t framePlayTimeNs = useHardwareTimestamp
-            ? (timestampTimeNs +
-               (((bufferStartFrame + static_cast<int64_t>(i)) - timestampFramePosition) * kNsPerSec) /
-                   sampleRate)
-            : (fallbackBufferStartPlayNs + (static_cast<int64_t>(i) * kNsPerSec) / sampleRate);
-
-        if (mHasPending) {
-            const int64_t pendingEffectiveNs =
-                mPendingSchedule.localStartTimeNs + mPendingSchedule.manualOffsetNs;
-            if (framePlayTimeNs >= pendingEffectiveNs) {
-                mActiveSchedule = mPendingSchedule;
-                mHasPending = false;
-                mLastTriggeredStep = -1;
-                mSawPreStart = true;
-            }
-        }
-
-        if (mActiveSchedule.isPlaying &&
-            mActiveSchedule.bpm >= 20.0 && mActiveSchedule.bpm <= 500.0 &&
-            mActiveSchedule.beatsPerBar >= 1 && mActiveSchedule.beatsPerBar <= 16 &&
-            mActiveSchedule.subdivision >= 1 && mActiveSchedule.subdivision <= 4) {
-            const int64_t effectiveStartNs =
-                mActiveSchedule.localStartTimeNs + mActiveSchedule.manualOffsetNs;
-
-            if (framePlayTimeNs < effectiveStartNs) {
-                mSawPreStart = true;
-                mCurrentBeatIndex.store(-1, std::memory_order_relaxed);
-            } else {
-                const int64_t elapsedNs = framePlayTimeNs - effectiveStartNs;
-                const double stepDurationNs =
-                    (kNsPerMinute / mActiveSchedule.bpm) /
-                    static_cast<double>(mActiveSchedule.subdivision);
-                const int64_t stepIndex =
-                    static_cast<int64_t>(static_cast<double>(elapsedNs) / stepDurationNs);
-
-                bool shouldTrigger = false;
-                if (mLastTriggeredStep < 0) {
-                    if (stepIndex == 0 && (mSawPreStart || elapsedNs < 20000000LL)) {
-                        shouldTrigger = true;
-                    } else {
-                        // Joined mid-stream: align step state silently until next beat edge
-                        mLastTriggeredStep = stepIndex;
-                        const int32_t beatIdx = static_cast<int32_t>(
-                            (stepIndex / mActiveSchedule.subdivision) % mActiveSchedule.beatsPerBar
-                        );
-                        mCurrentBeatIndex.store(beatIdx, std::memory_order_relaxed);
-                    }
-                } else if (stepIndex > mLastTriggeredStep) {
-                    shouldTrigger = true;
-                }
-
-                if (shouldTrigger) {
-                    mLastTriggeredStep = stepIndex;
-                    const int32_t beatIdx = static_cast<int32_t>(
-                        (stepIndex / mActiveSchedule.subdivision) % mActiveSchedule.beatsPerBar
-                    );
-                    const uint32_t accentLevel = (beatIdx >= 0 && beatIdx < 16)
-                        ? ((accentBitmask >> (static_cast<uint32_t>(beatIdx) * 2u)) & 0x3u)
-                        : 1u;
-                    const bool isMainBeat = (stepIndex % mActiveSchedule.subdivision == 0);
-
-                    if (accentLevel != 0u) {
-                        if (isMainBeat) {
-                            triggerClick(
-                                activeProfile,
-                                accentLevel >= 2u ? ClickType::Accent : ClickType::Regular
-                            );
-                        } else {
-                            triggerClick(activeProfile, ClickType::Subdivision);
-                        }
-                    }
-
-                    if (isMainBeat) {
-                        mCurrentBeatIndex.store(beatIdx, std::memory_order_relaxed);
-                        mBeatSequence.fetch_add(1, std::memory_order_relaxed);
-                    }
-                }
-            }
+        while (nextTriggerIdx < triggerCount && triggers[nextTriggerIdx].frameOffset == i) {
+            triggerClick(activeProfile, triggers[nextTriggerIdx].clickType);
+            ++nextTriggerIdx;
         }
 
         float mix = 0.0f;
@@ -384,7 +345,7 @@ oboe::DataCallbackResult MetronomeEngine::onAudioReady(
             }
         }
 
-        mix *= mActiveSchedule.volume;
+        mix *= activeVolume;
         out[i] = std::max(-1.0f, std::min(1.0f, mix));
     }
 

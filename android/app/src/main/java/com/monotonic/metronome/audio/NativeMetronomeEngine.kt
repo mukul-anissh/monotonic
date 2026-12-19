@@ -100,6 +100,50 @@ class NativeMetronomeEngine {
         }
     }
 
+    fun getPerformanceModeName(): String {
+        val handle = nativeHandle
+        if (handle == 0L) return "Normal"
+        return when (nativeGetPerformanceMode(handle)) {
+            12 -> "LowLatency"
+            10 -> "Normal"
+            11 -> "PowerSaving"
+            13 -> "Offload"
+            else -> "Normal"
+        }
+    }
+
+    fun isUsingHardwareTimestamp(): Boolean {
+        val handle = nativeHandle
+        return if (handle != 0L) nativeIsUsingHardwareTimestamp(handle) else false
+    }
+
+    fun getTimestampJitterMs(): Double {
+        val handle = nativeHandle
+        return if (handle != 0L) nativeGetTimestampJitterMs(handle) else 0.0
+    }
+
+    fun getXRunCount(): Int {
+        val handle = nativeHandle
+        return if (handle != 0L) nativeGetXRunCount(handle) else 0
+    }
+
+    fun getBufferSizeInFrames(): Int {
+        val handle = nativeHandle
+        return if (handle != 0L) nativeGetBufferSizeInFrames(handle) else 0
+    }
+
+    fun getFramesPerBurst(): Int {
+        val handle = nativeHandle
+        return if (handle != 0L) nativeGetFramesPerBurst(handle) else 0
+    }
+
+    fun pollStreamHealth() {
+        val handle = nativeHandle
+        if (handle != 0L) {
+            nativePollStreamHealth(handle)
+        }
+    }
+
     fun destroy() {
         val handle = nativeHandle
         if (handle != 0L) {
@@ -132,6 +176,13 @@ class NativeMetronomeEngine {
     private external fun nativeGetSampleRate(handle: Long): Int
     private external fun nativeIsExclusiveSharingMode(handle: Long): Boolean
     private external fun nativeGetAudioApi(handle: Long): Int
+    private external fun nativeGetPerformanceMode(handle: Long): Int
+    private external fun nativeIsUsingHardwareTimestamp(handle: Long): Boolean
+    private external fun nativeGetTimestampJitterMs(handle: Long): Double
+    private external fun nativeGetXRunCount(handle: Long): Int
+    private external fun nativeGetBufferSizeInFrames(handle: Long): Int
+    private external fun nativeGetFramesPerBurst(handle: Long): Int
+    private external fun nativePollStreamHealth(handle: Long)
 
     companion object {
         init {
